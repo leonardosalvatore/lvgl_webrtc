@@ -23,6 +23,9 @@
 
 #define MY_CLASS (&lv_gstreamer_class)
 
+/** Converts and scales in one G2D blit on NXP i.MX. Used when the plugin is installed */
+#define GSTREAMER_FACTORY_G2D_CONVERT "imxvideoconvert_g2d"
+
 
 /**********************
  *      TYPEDEFS
@@ -57,6 +60,12 @@ static bool gstreamer_copy_to_aligned_frame(lv_gstreamer_t * streamer, const uin
 static lv_result_t gstreamer_make_and_add_to_pipeline(lv_gstreamer_t * streamer,
                                                       const lv_gstreamer_pipeline_element_t * elements, size_t element_count);
 static lv_result_t gstreamer_send_state_changed(lv_gstreamer_t * streamer, lv_gstreamer_stream_state_t state);
+static void gstreamer_remove_from_pipeline(lv_gstreamer_t * streamer, const lv_gstreamer_pipeline_element_t * elements,
+                                           size_t element_count);
+static bool gstreamer_build_video_branch(lv_gstreamer_t * streamer, GstPad * pad, bool use_g2d,
+                                         lv_color_format_t display_format, int32_t target_w, int32_t target_h);
+static bool gstreamer_has_factory(const char * factory_name);
+static lv_color_format_t gstreamer_get_frame_color_format(lv_color_format_t display_format, bool use_g2d);
 static bool gstreamer_element_has_property(GstElement * element, const char * property_name);
 static const char * gstreamer_get_gst_format(lv_color_format_t color_format);
 static lv_color_format_t gstreamer_resolve_color_format(lv_obj_t * obj);
@@ -572,8 +581,14 @@ static bool gstreamer_store_frame(lv_gstreamer_t * streamer, GstSample * sample,
     const size_t src_offset = vmeta ? vmeta->offset[0] : 0;
     uint8_t * const src_data = map->data + src_offset;
 
-    const bool aligned = (lv_uintptr_t)src_data % LV_DRAW_BUF_ALIGN == 0
-                         && src_stride == lv_draw_buf_width_to_stride(w, streamer->color_format);
+    /* The mapped buffer is drawn as is when LVGL accepts its layout, which saves a copy of
+     * the whole frame. With LV_DRAW_BUF_STRIDE_ALIGN == 1 the image is read with the stride
+     * stored in its header, so a padded stride is fine as long as the buffer really holds
+     * `h` rows of it. With any other alignment LVGL expects its own stride.*/
+    const uint32_t lv_stride = lv_draw_buf_width_to_stride(w, streamer->color_format);
+    const bool stride_ok = LV_DRAW_BUF_STRIDE_ALIGN == 1 ? src_stride >= lv_stride : src_stride == lv_stride;
+    const bool fits = map->size >= src_offset && (size_t)src_stride * h <= map->size - src_offset;
+    const bool aligned = (lv_uintptr_t)src_data % LV_DRAW_BUF_ALIGN == 0 && stride_ok && fits;
 
     gstreamer_release_frame(streamer);
 
@@ -776,6 +791,137 @@ static bool gstreamer_set_child_proxy_string(GstElement * element, const char * 
     return true;
 }
 
+static bool gstreamer_has_factory(const char * factory_name)
+{
+    GstElementFactory * factory = gst_element_factory_find(factory_name);
+    if(!factory) {
+        return false;
+    }
+    gst_object_unref(factory);
+    return true;
+}
+
+static lv_color_format_t gstreamer_get_frame_color_format(lv_color_format_t display_format, bool use_g2d)
+{
+    /* Video has no transparency. An XRGB8888 frame is copied to an ARGB8888 display row by
+     * row, while an ARGB8888 frame is alpha blended pixel by pixel. That copy also writes
+     * the padding byte of the frame to the alpha channel of the display, so the opaque
+     * format is only requested from videoconvert, which fills that byte with 0xff when it
+     * converts. imxvideoconvert_g2d keeps the display format until its padding byte is
+     * known to be 0xff too.*/
+    if(display_format == LV_COLOR_FORMAT_ARGB8888 && !use_g2d) {
+        return LV_COLOR_FORMAT_XRGB8888;
+    }
+    return display_format;
+}
+
+static void gstreamer_remove_from_pipeline(lv_gstreamer_t * streamer, const lv_gstreamer_pipeline_element_t * elements,
+                                           size_t element_count)
+{
+    for(size_t i = 0; i < element_count; ++i) {
+        /* Looked up by name rather than through the stored pointer: after a failed
+         * gstreamer_make_and_add_to_pipeline() an element may never have been added*/
+        GstElement * el = gst_bin_get_by_name(GST_BIN(streamer->pipeline), elements[i].name);
+        if(el) {
+            gst_element_set_state(el, GST_STATE_NULL);
+            gst_bin_remove(GST_BIN(streamer->pipeline), el);
+            gst_object_unref(el);
+        }
+        *(elements[i].store) = NULL;
+    }
+}
+
+/**
+ * Create `convert [! videoscale] ! queue ! appsink` and link the discovered video pad to it.
+ * Nothing is left in the pipeline on failure, so the caller can try another converter.
+ */
+static bool gstreamer_build_video_branch(lv_gstreamer_t * streamer, GstPad * pad, bool use_g2d,
+                                         lv_color_format_t display_format, int32_t target_w, int32_t target_h)
+{
+    GstElement * video_app_sink = NULL;
+    GstElement * video_queue = NULL;
+    GstElement * video_scale = NULL;
+
+    const char * convert_factory = use_g2d ? GSTREAMER_FACTORY_G2D_CONVERT : "videoconvert";
+    const bool has_target_size = (target_w > 0) && (target_h > 0);
+    /* videoscale is only needed with the software converter: imxvideoconvert_g2d
+     * already scales, and without a target size there is nothing to scale to.*/
+    const bool use_scale = !use_g2d && has_target_size;
+    const lv_color_format_t frame_format = gstreamer_get_frame_color_format(display_format, use_g2d);
+
+    lv_gstreamer_pipeline_element_t elements[4];
+    size_t element_count = 0;
+    elements[element_count++] = (lv_gstreamer_pipeline_element_t) {
+        convert_factory, "lv_gstreamer_video_convert", &streamer->video_convert
+    };
+    if(use_scale) {
+        elements[element_count++] = (lv_gstreamer_pipeline_element_t) {
+            "videoscale", "lv_gstreamer_video_scale", &video_scale
+        };
+    }
+    elements[element_count++] = (lv_gstreamer_pipeline_element_t) {
+        "queue", "lv_gstreamer_video_queue", &video_queue
+    };
+    elements[element_count++] = (lv_gstreamer_pipeline_element_t) {
+        "appsink", "lv_gstreamer_video_sink", &video_app_sink
+    };
+    if(gstreamer_make_and_add_to_pipeline(streamer, elements, element_count) != LV_RESULT_OK) {
+        goto failed;
+    }
+
+    /* Set the color format the appsink should deliver and, when we know the widget
+     * size, the resolution to scale to. No framerate is imposed: WebRTC frames
+     * don't arrive on a clean grid and max-buffers=1 + drop already keep only the
+     * newest frame.*/
+    char caps_str[160];
+    if(has_target_size) {
+        lv_snprintf(caps_str, sizeof(caps_str),
+                    "video/x-raw,format=%s,width=%" LV_PRId32 ",height=%" LV_PRId32,
+                    gstreamer_get_gst_format(frame_format), target_w, target_h);
+    }
+    else {
+        lv_snprintf(caps_str, sizeof(caps_str), "video/x-raw,format=%s", gstreamer_get_gst_format(frame_format));
+    }
+
+    GstCaps * appsink_caps = gst_caps_from_string(caps_str);
+    g_object_set(G_OBJECT(video_app_sink), "emit-signals", TRUE, "sync", FALSE, "max-buffers", 1, "drop", TRUE, "caps",
+                 appsink_caps, NULL);
+    gst_caps_unref(appsink_caps);
+
+    const bool linked = use_scale
+                        ? gst_element_link_many(streamer->video_convert, video_scale, video_queue, video_app_sink, NULL)
+                        : gst_element_link_many(streamer->video_convert, video_queue, video_app_sink, NULL);
+    if(!linked) {
+        LV_LOG_WARN("Failed to link %s to the video sink", convert_factory);
+        goto failed;
+    }
+
+    /* The frames are decoded to this format from now on*/
+    streamer->color_format = frame_format;
+
+    for(size_t i = 0; i < element_count; ++i) {
+        gst_element_sync_state_with_parent(*elements[i].store);
+    }
+    g_signal_connect(video_app_sink, "new-sample", G_CALLBACK(on_new_sample), streamer);
+
+    GstPad * video_convert_sink_pad = gst_element_get_static_pad(streamer->video_convert, "sink");
+    const bool pad_linked = video_convert_sink_pad && gst_pad_link(pad, video_convert_sink_pad) == GST_PAD_LINK_OK;
+    if(video_convert_sink_pad) {
+        gst_object_unref(video_convert_sink_pad);
+    }
+    if(!pad_linked) {
+        LV_LOG_WARN("Failed to link the discovered video pad to %s", convert_factory);
+        streamer->color_format = display_format;
+        goto failed;
+    }
+
+    return true;
+
+failed:
+    gstreamer_remove_from_pipeline(streamer, elements, element_count);
+    return false;
+}
+
 static void on_decode_pad_added(GstElement * element, GstPad * pad, gpointer user_data)
 {
     LV_ASSERT(element != NULL);
@@ -790,11 +936,10 @@ static void on_decode_pad_added(GstElement * element, GstPad * pad, gpointer use
     LV_LOG_TRACE("Pad discovered %s", name);
 
     if(g_str_has_prefix(name, "video/")) {
-        if(!streamer->video_convert) {
-            GstElement * video_app_sink;
-            GstElement * video_queue;
-            GstElement * video_scale = NULL;
-
+        if(streamer->video_convert) {
+            LV_LOG_WARN("Received another video pad '%s' but our video pipeline is already linked - Ignoring", name);
+        }
+        else {
             /* Read the widget size so we can ask the pipeline to scale the frame to it.
              * The class default is LV_SIZE_CONTENT, so before the first frame the size is
              * often 0. In that case we don't constrain width/height and the widget sizes
@@ -803,83 +948,23 @@ static void on_decode_pad_added(GstElement * element, GstPad * pad, gpointer use
             lv_obj_update_layout(widget);
             const int32_t widget_w = lv_obj_get_width(widget);
             const int32_t widget_h = lv_obj_get_height(widget);
-            const bool has_target_size = (widget_w > 0) && (widget_h > 0);
+            const lv_color_format_t display_format = streamer->color_format;
 
             /* On the i.MX8MP, imxvideoconvert_g2d does both the color conversion and the
-             * scaling in a single G2D blit. Fall back to the software videoconvert (plus a
-             * videoscale when a target size is set) on platforms without the G2D plugin.*/
-            GstElementFactory * g2d_factory = gst_element_factory_find("imxvideoconvert_g2d");
-            const bool use_g2d = (g2d_factory != NULL);
-            const char * convert_factory = use_g2d ? "imxvideoconvert_g2d" : "videoconvert";
-            if(g2d_factory) {
-                gst_object_unref(g2d_factory);
+             * scaling in a single G2D blit. It is used when the plugin is installed and
+             * accepts this stream. Everywhere else, and when it can't be linked, the software
+             * videoconvert (plus a videoscale when a target size is set) does the same job.*/
+            bool built = false;
+            if(gstreamer_has_factory(GSTREAMER_FACTORY_G2D_CONVERT)) {
+                built = gstreamer_build_video_branch(streamer, pad, true, display_format, widget_w, widget_h);
+                if(!built) {
+                    LV_LOG_WARN(GSTREAMER_FACTORY_G2D_CONVERT " could not be linked, falling back to videoconvert");
+                }
             }
-            /* videoscale is only needed for the software fallback: imxvideoconvert_g2d
-             * already scales, and without a target size there is nothing to scale to.*/
-            const bool use_scale = !use_g2d && has_target_size;
-
-            lv_gstreamer_pipeline_element_t elements[4];
-            size_t element_count = 0;
-            elements[element_count++] = (lv_gstreamer_pipeline_element_t) {
-                convert_factory, "lv_gstreamer_video_convert", &streamer->video_convert
-            };
-            if(use_scale) {
-                elements[element_count++] = (lv_gstreamer_pipeline_element_t) {
-                    "videoscale", "lv_gstreamer_video_scale", &video_scale
-                };
+            if(!built && !gstreamer_build_video_branch(streamer, pad, false, display_format, widget_w, widget_h)) {
+                LV_LOG_ERROR("Failed to set up the video pipeline for the discovered pad '%s'", name);
             }
-            elements[element_count++] = (lv_gstreamer_pipeline_element_t) {
-                "queue", "lv_gstreamer_video_queue", &video_queue
-            };
-            elements[element_count++] = (lv_gstreamer_pipeline_element_t) {
-                "appsink", "lv_gstreamer_video_sink", &video_app_sink
-            };
-            if(gstreamer_make_and_add_to_pipeline(streamer, elements, element_count) != LV_RESULT_OK) {
-                goto exit;
-            }
-
-            /* Set the color format the appsink should deliver and, when we know the widget
-             * size, the resolution to scale to. No framerate is imposed: WebRTC frames
-             * don't arrive on a clean grid and max-buffers=1 + drop already keep only the
-             * newest frame.*/
-            char caps_str[160];
-            if(has_target_size) {
-                lv_snprintf(caps_str, sizeof(caps_str),
-                            "video/x-raw,format=%s,width=%" LV_PRId32 ",height=%" LV_PRId32,
-                            gstreamer_get_gst_format(streamer->color_format), widget_w, widget_h);
-            }
-            else {
-                lv_snprintf(caps_str, sizeof(caps_str), "video/x-raw,format=%s",
-                            gstreamer_get_gst_format(streamer->color_format));
-            }
-
-            GstCaps * appsink_caps = gst_caps_from_string(caps_str);
-            g_object_set(G_OBJECT(video_app_sink), "emit-signals", TRUE, "sync", FALSE, "max-buffers", 1, "drop", TRUE, "caps",
-                         appsink_caps, NULL);
-            gst_caps_unref(appsink_caps);
-
-            const bool linked = use_scale
-                                ? gst_element_link_many(streamer->video_convert, video_scale, video_queue, video_app_sink,
-                                                        NULL)
-                                : gst_element_link_many(streamer->video_convert, video_queue, video_app_sink, NULL);
-            if(!linked) {
-                LV_LOG_ERROR("Failed to link video convert to sink");
-                goto exit;
-            }
-            for(size_t i = 0; i < element_count; ++i) {
-                gst_element_sync_state_with_parent(*elements[i].store);
-            }
-            g_signal_connect(video_app_sink, "new-sample", G_CALLBACK(on_new_sample), streamer);
         }
-
-        GstPad * video_convert_sink_pad = gst_element_get_static_pad(streamer->video_convert, "sink");
-        if(gst_pad_is_linked(video_convert_sink_pad)) {
-            LV_LOG_WARN("Received another video pad '%s' but our video pipeline is already linked - Ignoring", name);
-        }
-        else if(gst_pad_link(pad, video_convert_sink_pad) != GST_PAD_LINK_OK) {
-            LV_LOG_ERROR("Failed to link discovered pad '%s' to videoconvert", name);
-        }
-        gst_object_unref(video_convert_sink_pad);
     }
     else if(g_str_has_prefix(name, "audio/")) {
         if(!streamer->audio_convert) {

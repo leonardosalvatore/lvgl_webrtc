@@ -128,6 +128,36 @@ static lv_obj_t * create_player(void)
     return player;
 }
 
+/* GStreamer has to be initialized, i.e. a player has to exist, before this is called */
+static bool has_factory(const char * factory_name)
+{
+    GstElementFactory * factory = gst_element_factory_find(factory_name);
+    if(!factory) return false;
+    gst_object_unref(factory);
+    return true;
+}
+
+static bool pipeline_has_element(lv_obj_t * player, const char * element_name)
+{
+    const lv_gstreamer_t * streamer = (const lv_gstreamer_t *)player;
+    GstElement * element = gst_bin_get_by_name(GST_BIN(streamer->pipeline), element_name);
+    if(!element) return false;
+    gst_object_unref(element);
+    return true;
+}
+
+static void assert_element_factory(lv_obj_t * player, const char * element_name, const char * factory_name)
+{
+    const lv_gstreamer_t * streamer = (const lv_gstreamer_t *)player;
+    GstElement * element = gst_bin_get_by_name(GST_BIN(streamer->pipeline), element_name);
+    TEST_ASSERT_NOT_NULL_MESSAGE(element, element_name);
+
+    char actual[64];
+    lv_snprintf(actual, sizeof(actual), "%s", GST_OBJECT_NAME(gst_element_get_factory(element)));
+    gst_object_unref(element);
+    TEST_ASSERT_EQUAL_STRING(factory_name, actual);
+}
+
 void test_gstreamer_without_source(void)
 {
     lv_obj_t * player = create_player();
@@ -263,6 +293,127 @@ void test_gstreamer_follows_display_color_format(void)
 #endif
 }
 
+void test_gstreamer_software_converter(void)
+{
+    lv_obj_t * player = create_player();
+    if(has_factory("imxvideoconvert_g2d")) {
+        TEST_IGNORE_MESSAGE("imxvideoconvert_g2d is installed, the software converter is not used on this machine");
+    }
+
+    TEST_ASSERT_EQUAL(LV_RESULT_OK, lv_gstreamer_set_src(player, LV_GSTREAMER_FACTORY_TEST_VIDEO, NULL, NULL));
+    lv_gstreamer_play(player);
+    TEST_ASSERT_TRUE(pump_until(&event_cnt[LV_GSTREAMER_STREAM_STATE_START], 1, 3000));
+
+    /* Without the i.MX plugin the widget converts in software, and it has nothing to
+     * scale to as long as it has no size of its own */
+    assert_element_factory(player, "lv_gstreamer_video_convert", "videoconvert");
+    TEST_ASSERT_FALSE(pipeline_has_element(player, "lv_gstreamer_video_scale"));
+}
+
+void test_gstreamer_scales_to_widget_size(void)
+{
+    lv_obj_t * player = create_player();
+    lv_obj_set_size(player, 160, 120);
+    const bool has_g2d = has_factory("imxvideoconvert_g2d");
+
+    TEST_ASSERT_EQUAL(LV_RESULT_OK, lv_gstreamer_set_src(player, LV_GSTREAMER_FACTORY_TEST_VIDEO, NULL, NULL));
+    lv_gstreamer_play(player);
+    TEST_ASSERT_TRUE(pump_until(&event_cnt[LV_GSTREAMER_STREAM_STATE_START], 1, 3000));
+
+    /* The 320x240 test video is scaled by the pipeline, not by LVGL */
+    const lv_image_dsc_t * frame = lv_image_get_src(player);
+    TEST_ASSERT_NOT_NULL(frame);
+    TEST_ASSERT_EQUAL(160, frame->header.w);
+    TEST_ASSERT_EQUAL(120, frame->header.h);
+    TEST_ASSERT_EQUAL(160, lv_obj_get_width(player));
+    TEST_ASSERT_EQUAL(120, lv_obj_get_height(player));
+
+    /* imxvideoconvert_g2d scales by itself, videoconvert needs a videoscale */
+    TEST_ASSERT_EQUAL(!has_g2d, pipeline_has_element(player, "lv_gstreamer_video_scale"));
+}
+
+static void assert_opaque_frames_on_argb8888_display(const char * factory, const char * property, const char * source,
+                                                     uint32_t w, uint32_t h)
+{
+    /* Restored by tearDown() */
+    lv_display_set_color_format(lv_display_get_default(), LV_COLOR_FORMAT_ARGB8888);
+
+    lv_obj_t * player = create_player();
+    if(has_factory("imxvideoconvert_g2d")) {
+        TEST_IGNORE_MESSAGE("imxvideoconvert_g2d is installed, it keeps the color format of the display");
+    }
+
+    TEST_ASSERT_EQUAL(LV_RESULT_OK, lv_gstreamer_set_src(player, factory, property, source));
+    lv_gstreamer_play(player);
+    TEST_ASSERT_TRUE(pump_until(&event_cnt[LV_GSTREAMER_STREAM_STATE_START], 1, 3000));
+
+    /* Video has no alpha channel worth blending: the frame is opaque, so that it is
+     * copied to the display instead of being blended pixel by pixel */
+    const lv_image_dsc_t * frame = lv_image_get_src(player);
+    TEST_ASSERT_NOT_NULL(frame);
+    TEST_ASSERT_EQUAL(LV_COLOR_FORMAT_XRGB8888, frame->header.cf);
+    TEST_ASSERT_EQUAL(w, frame->header.w);
+    TEST_ASSERT_EQUAL(h, frame->header.h);
+
+    /* That copy takes the padding byte along to the alpha channel of the display */
+    for(uint32_t y = 0; y < h; y++) {
+        const uint8_t * row = frame->data + y * frame->header.stride;
+        for(uint32_t x = 0; x < w; x++) {
+            if(row[x * 4 + 3] != 0xff) {
+                char msg[96];
+                lv_snprintf(msg, sizeof(msg), "padding byte 0x%02x at %" LV_PRIu32 ",%" LV_PRIu32,
+                            row[x * 4 + 3], x, y);
+                TEST_FAIL_MESSAGE(msg);
+            }
+        }
+    }
+}
+
+void test_gstreamer_opaque_frames_on_argb8888_display(void)
+{
+    /* Decoded as I420, so videoconvert really converts */
+    assert_opaque_frames_on_argb8888_display(LV_GSTREAMER_FACTORY_FILE, LV_GSTREAMER_PROPERTY_FILE, TEST_VIDEO_PATH,
+                                             TEST_VIDEO_SIZE, TEST_VIDEO_SIZE);
+    assert_frame_is_video_color(lv_image_get_src(lv_obj_get_child(lv_screen_active(), 0)));
+}
+
+void test_gstreamer_opaque_frames_from_raw_source(void)
+{
+    /* The source produces the requested format itself, videoconvert passes it through */
+    assert_opaque_frames_on_argb8888_display(LV_GSTREAMER_FACTORY_TEST_VIDEO, NULL, NULL, 320, 240);
+}
+
+void test_gstreamer_webrtcsrc(void)
+{
+    lv_obj_t * player = create_player();
+    if(!has_factory(LV_GSTREAMER_FACTORY_WEBRTCSRC)) {
+        TEST_IGNORE_MESSAGE("webrtcsrc (gst-plugins-rs) is not installed");
+    }
+
+    /* Nothing listens there. The pipeline is only built, not started */
+    TEST_ASSERT_EQUAL(LV_RESULT_OK, lv_gstreamer_set_src(player, LV_GSTREAMER_FACTORY_WEBRTCSRC,
+                                                         LV_GSTREAMER_PROPERTY_WEBRTCSRC, "ws://127.0.0.1:8443"));
+
+    /* webrtcsrc decodes by itself */
+    assert_element_factory(player, "lv_gstreamer_source", LV_GSTREAMER_FACTORY_WEBRTCSRC);
+    TEST_ASSERT_FALSE(pipeline_has_element(player, "lv_gstreamer_decodebin"));
+
+    const lv_gstreamer_t * streamer = (const lv_gstreamer_t *)player;
+    GstElement * source = gst_bin_get_by_name(GST_BIN(streamer->pipeline), "lv_gstreamer_source");
+    if(g_object_class_find_property(G_OBJECT_GET_CLASS(source), "stun-server")) {
+        gchar * stun_server = NULL;
+        g_object_get(G_OBJECT(source), "stun-server", &stun_server, NULL);
+        char actual[64];
+        lv_snprintf(actual, sizeof(actual), "%s", stun_server ? stun_server : "(null)");
+        g_free(stun_server);
+        gst_object_unref(source);
+        TEST_ASSERT_EQUAL_STRING("stun://localhost", actual);
+    }
+    else {
+        gst_object_unref(source);
+    }
+}
+
 void test_gstreamer_queue_stays_bounded(void)
 {
     lv_obj_t * player = create_player();
@@ -343,6 +494,11 @@ void test_gstreamer_missing_file(void) { }
 void test_gstreamer_videotestsrc(void) { }
 void test_gstreamer_file_playback(void) { }
 void test_gstreamer_follows_display_color_format(void) { }
+void test_gstreamer_software_converter(void) { }
+void test_gstreamer_scales_to_widget_size(void) { }
+void test_gstreamer_opaque_frames_on_argb8888_display(void) { }
+void test_gstreamer_opaque_frames_from_raw_source(void) { }
+void test_gstreamer_webrtcsrc(void) { }
 void test_gstreamer_queue_stays_bounded(void) { }
 void test_gstreamer_delete_while_playing(void) { }
 void test_gstreamer_dump(void) { }
